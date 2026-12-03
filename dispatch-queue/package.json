@@ -1,0 +1,29 @@
+{
+  "name": "dispatch-queue",
+  "version": "1.0.0",
+  "private": true,
+  "description": "持久化缓存路由配置派发队列（SQLite + 多进程 worker）",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "queue": "node dist/queue/queue-server.js",
+    "receiver": "node dist/receiver/receiver-server.js",
+    "worker": "node dist/worker/worker.js",
+    "test:integration": "node --import tsx test/integration.test.ts",
+    "demo": "node --import tsx scripts/demo.ts",
+    "test": "npm run test:integration"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.8.1"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.10.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
