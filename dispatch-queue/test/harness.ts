@@ -57,8 +57,15 @@ export class Harness {
       [name === 'queue' ? 'QUEUE_PORT' : 'RECEIVER_PORT']: String(port),
       [name === 'queue' ? 'QUEUE_DB' : 'RECEIVER_DB']: join(this.dir, `${name}.db`),
       ...(name === 'queue'
-        ? { RECEIVER_ADDR: `127.0.0.1:${this.receiverPort}`, LEASE_MS: '1500', SWEEP_MS: '500' }
-        : {}),
+        ? {
+            RECEIVER_ADDR: `127.0.0.1:${this.receiverPort}`,
+            LEASE_MS: '1500',
+            SWEEP_MS: '500',
+            // 测试中把查证超时缩短，慢响应/重连场景能在预算内观察到完整恢复。
+            PROBE_TIMEOUT_MS: '800',
+            DEBUG_PROTOCOL: '1',
+          }
+        : { RECEIVER_FIXTURE: '1' }),
       ...extraEnv,
     };
     const child = this.spawn(name, ['--import', 'tsx', entry], env);
@@ -115,6 +122,7 @@ export class Harness {
       for (const line of chunk.split('\n').filter(Boolean)) console.log(`  · ${name} | ${line}`);
     });
     child.stderr?.on('data', (chunk: string) => {
+      logs.push(chunk);
       for (const line of chunk.split('\n').filter(Boolean)) console.log(`  · ${name} | ! ${line}`);
     });
     child.on('exit', (code, signal) => {
@@ -129,6 +137,21 @@ export class Harness {
     const p = this.procs.get(name);
     if (!p) throw new Error(`进程不存在: ${name}`);
     return p;
+  }
+
+  /** 读取某子进程截至目前的全部 stdout/stderr 日志（spawn 时已挂载 logs）。 */
+  logs(name: string): string {
+    const proc = this.get(name) as ChildProcess & { logs?: string[] };
+    return (proc.logs ?? []).join('\n');
+  }
+
+  /** 等待某子进程日志中出现指定片段。 */
+  async waitForLog(name: string, snippet: string, timeoutMs = 10_000): Promise<void> {
+    await this.waitUntil(
+      `日志 ${name} 包含 "${snippet}"`,
+      async () => this.logs(name).includes(snippet),
+      timeoutMs,
+    );
   }
 
   async waitForExit(name: string, timeoutMs = 10000): Promise<number | null> {

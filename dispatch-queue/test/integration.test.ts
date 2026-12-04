@@ -389,6 +389,132 @@ async function main(): Promise<void> {
         q.close();
       }
     });
+
+    // ---- 测试 7：查证调用链在慢响应/重连下不串结果 ---------------------
+    await test('7. 慢响应/重连下查证不串结果：周期补查不叠加不积压，手工补查独立，失败可辨别，领取续租照常', async () => {
+      // 计时基准：SWEEP_MS=500、PROBE_TIMEOUT_MS=800、LEASE_MS=1500
+      const ctl = h.receiverClient();
+      const raw = h.queueClient();
+      try {
+        // ===== 阶段 1：一轮周期补查卡在慢响应上 =====
+        await req(raw, { op: 'publish', node: 'build-J', version: 1, config: { routes: ['j1'] } });
+        h.startWorker('J-crash', {
+          NODE_FILTER: 'build-J',
+          CRASH_AFTER_WRITE: '1',
+          ONESHOT: '1',
+          DISABLE_HEARTBEAT: '1',
+        });
+        await h.waitForExit('worker:J-crash', 8000);
+        // 随后一次性放慢下一条 probe：下一轮周期补查（500ms 内）必然命中并卡在途。
+        await req(ctl, { op: 'probe-delay-next', delayMs: 3000 });
+        await h.waitForLog('receiver', 'probe 延迟 3000ms', 5000);
+
+        // 周期轮在慢响应上在途（800ms 后才超时回收）：v1 仍未结案
+        const stuckRow = (await req(raw, { op: 'progress', node: 'build-J', version: 1 })).rows as JsonResponse[];
+        assert(stuckRow[0]!.state === 'dispatched', '慢响应在途期间 v1 保持 dispatched');
+
+        // 周期轮在途期间，手工补查必须独立完成：同一长连接上凭借 reqId
+        // 各取各的响应，手工请求不等周期轮的慢应答
+        const t0 = Date.now();
+        const manual = await raw.request({ op: 'reconcile' });
+        const cost = Date.now() - t0;
+        assert(manual.ok === true, `手工补查应独立成功，不被卡住的周期轮阻塞: ${String(manual.error)}`);
+        assert(cost < 2000, `手工补查不能排队等待慢响应，实际耗时 ${cost}ms`);
+        assert(
+          (manual.counters as JsonResponse)?.checked === 1,
+          '手工补查必须覆盖发起时全部待结案项（恰好 build-J v1 一项）',
+        );
+        const j1 = (await req(raw, { op: 'progress', node: 'build-J', version: 1 })).rows as JsonResponse[];
+        assert(j1[0]!.state === 'effective', '查证为曾经生效 → 手工补查结案 effective');
+
+        // 周期轮在途时，后续定时触发只跳过，不启动新一轮、不积压
+        await h.waitForLog('queue', '上一轮仍在途，跳过本次触发', 5000);
+
+        // 卡住期间任务领取与续租照常：发布 v2 并由独立 worker 正常做完
+        await req(raw, { op: 'publish', node: 'build-J', version: 2, config: { routes: ['j2'] } });
+        h.startWorker('J-drain', { NODE_FILTER: 'build-J', ONESHOT: '1' });
+        await waitForState(h, 'build-J', 2, 'effective', 8000);
+        await h.waitForExit('worker:J-drain', 5000).catch(() => undefined);
+
+        // 周期轮最终查证超时，失败被显式记录，且没有任何版本被错误结案
+        await h.waitForLog('queue', 'request-timeout: probe', 5000);
+        // 等慢响应落地（其 socket 已在超时时销毁，迟到应答不可能进入后续调用）
+        await sleep(1500);
+        const jRows = (await req(raw, { op: 'progress', node: 'build-J' })).rows as JsonResponse[];
+        assert(
+          jRows[0]!.state === 'effective' && jRows[1]!.state === 'effective',
+          '迟到应答到达后结案状态不得被改写或串号',
+        );
+        // 一次性延迟已消费：连接恢复后新一轮周期补查应正常成功
+        await h.waitUntil(
+          '周期补查恢复成功',
+          async () => h.logs('queue').includes('reconcile(periodic) open=0'),
+          6000,
+        );
+        const recover = await raw.request({ op: 'reconcile' });
+        assert(recover.ok === true, '连接恢复后各请求应收到自己的结果，手工补查恢复正常');
+
+        // ===== 阶段 2：在途期间接收端重连 =====
+        await req(raw, { op: 'publish', node: 'build-K', version: 1, config: { routes: ['k1'] } });
+        h.startWorker('K-crash', {
+          NODE_FILTER: 'build-K',
+          CRASH_AFTER_WRITE: '1',
+          ONESHOT: '1',
+          DISABLE_HEARTBEAT: '1',
+        });
+        await h.waitForExit('worker:K-crash', 8000);
+        await req(ctl, { op: 'probe-delay-next', delayMs: 3000 });
+        await h.waitForLog('receiver', 'probe 延迟 3000ms', 5000);
+
+        // 在途请求还挂着时重启接收端：在途请求被连接关闭事件立即拒绝，
+        // 队列自动重连，不把旧连接的任何残留响应当成新请求的结果
+        const shutClient = h.receiverClient();
+        await shutClient.request({ op: 'shutdown' });
+        await h.waitForExit('receiver', 5000);
+        await h.waitForLog('queue', '查证失败', 5000);
+        await h.startServer('receiver');
+        // 新接收端默认不带夹具延迟，重连后手工补查应成功且结果归属正确
+        let kManual: JsonResponse | null = null;
+        await h.waitUntil(
+          '重连后手工补查成功',
+          async () => {
+            const res = await raw.request({ op: 'reconcile' });
+            if (res.ok) kManual = res;
+            return res.ok === true;
+          },
+          8000,
+        );
+        assert(kManual !== null, '接收端恢复后手工补查应成功');
+        const k1 = (await req(raw, { op: 'progress', node: 'build-K', version: 1 })).rows as JsonResponse[];
+        assert(k1[0]!.state === 'effective', '重连后查证结果必须正确归属到 build-K v1');
+
+        // ===== 阶段 3：查证失败可从响应中辨别，且不产生错误结案 =====
+        await req(raw, { op: 'publish', node: 'build-L', version: 1, config: { routes: ['l1'] } });
+        const downClient = h.receiverClient();
+        await downClient.request({ op: 'shutdown' });
+        await h.waitForExit('receiver', 5000);
+        const failed = await raw.request({ op: 'reconcile' });
+        assert(failed.ok === false && failed.failed === true, '查证失败必须在响应中显式可辨别');
+        assert(typeof failed.error === 'string' && failed.error.length > 0, '失败响应应带原因');
+        const lPending = (await req(raw, { op: 'progress', node: 'build-L', version: 1 })).rows as JsonResponse[];
+        assert(lPending[0]!.state === 'pending', '查证失败时未结案版本必须原样保留，不得误判结案');
+
+        await h.startServer('receiver');
+        await h.waitUntil(
+          '接收端恢复后补查恢复',
+          async () => (await raw.request({ op: 'reconcile' })).ok === true,
+          8000,
+        );
+        const lStill = (await req(raw, { op: 'progress', node: 'build-L', version: 1 })).rows as JsonResponse[];
+        assert(lStill[0]!.state === 'pending', '从无写入记录的版本补查后保持 pending，等待正常派发');
+        h.startWorker('L-fix', { NODE_FILTER: 'build-L', ONESHOT: '1' });
+        await waitForState(h, 'build-L', 1, 'effective', 8000);
+        await h.waitForExit('worker:L-fix', 5000).catch(() => undefined);
+      } finally {
+        raw.close();
+        ctl.close();
+      }
+    });
   } finally {
     clearTimeout(globalTimer);
     await h.cleanup();

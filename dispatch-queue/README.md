@@ -17,6 +17,8 @@
 | 结案区分“曾经生效”和“跳过” | 终态 `effective` / `skipped`；进度查询同时给出 `everEffective`、`superseded` |
 | 写入后、汇报前进程退出也能正确结案 | 接收端留有写入事实，队列重启/周期补查通过 `probe` 查证后结案 |
 | 补查量不随已结案历史增长 | 补查只 `SELECT` 未结案版本，probe 批次大小 = 当前未结案数（测试 6 有断言） |
+| 慢响应/重连不串结果 | 每条请求带单调递增 `reqId`，响应按 `reqId` 多路复用关联，不按到达顺序认领；超时即回收连接，迟到应答随旧连接销毁（测试 7 有断言） |
+| 周期补查不叠加、不积压 | 周期轮带在途护栏，上一轮未结束时定时触发直接跳过；手工 `reconcile` 独立发起，不被卡住的周期轮阻塞 |
 
 ## 目录结构
 
@@ -70,6 +72,9 @@ QUEUE_ADDR=127.0.0.1:7100 RECEIVER_ADDR=127.0.0.1:7101 npm run worker
 | `RECEIVER_ADDR` / `QUEUE_ADDR` | 队列→接收端、worker→队列的地址 | `127.0.0.1:7101` / `127.0.0.1:7100` |
 | `LEASE_MS` | 租约时长，worker 心跳间隔取其 1/3 | `10000` |
 | `SWEEP_MS` | 队列周期补查间隔 | `5000` |
+| `PROBE_TIMEOUT_MS` | 队列单次查证请求超时，超时回收连接并等待下一轮 | `8000` |
+| `RECEIVER_FIXTURE` | 接收端开启 `probe-delay-*` 慢响应夹具（仅测试用） | 关 |
+| `DEBUG_PROTOCOL=1` | 打印协议层连接/超时/迟到应答诊断日志 | 关 |
 | `POLL_MS` | worker 空队列轮询间隔 | `200` |
 | `NODE_FILTER` | worker 只领取指定节点（夹具） | 无 |
 | `PRE_WRITE_DELAY_MS` | 领取后写入前延迟，模拟卡在执行途中（夹具） | `0` |
@@ -94,7 +99,7 @@ node dist/common/cli.js 127.0.0.1:7100 '{"op":"publish","node":"build-01","versi
 | `heartbeat` | `workerId, leaseToken` | `renewed`，换手后旧持有者为 false |
 | `report` | `workerId, leaseToken, node, version, outcome` | `accepted`；失败原因 `stale-owner` / `already-closed` |
 | `progress` | `node`，可选 `version` | `rows[]`：`state/everEffective/superseded/attempt/leaseOwner` |
-| `reconcile` | 无 | 立即对未结案版本补查一次，返回 `stats` |
+| `reconcile` | 无 | 立即对未结案版本补查一次，返回 `stats`；查证失败时 `ok=false, failed=true` 并带 `error`，未结案版本原样保留 |
 | `stats` | 无 | `total/open/effective/skipped` 计数 |
 | `shutdown` | 无 | 优雅关闭队列进程 |
 
@@ -125,7 +130,8 @@ node dist/common/cli.js 127.0.0.1:7100 '{"op":"publish","node":"build-01","versi
 | `current` | `node` | 节点当前生效版本与完整配置 |
 | `history` | `node` | 全部写入留痕（含被防回退拒绝生效的迟到写入） |
 | `probe-metrics` | 无 | 累计 probe 批次/条目数，验证补查量只随未结案数增长 |
-| `shutdown` | 无 | 优雅关闭接收端进程 |
+| `probe-delay-next` / `probe-delay-sticky` / `probe-delay-reset` | `delayMs` | 慢响应夹具（仅 `RECEIVER_FIXTURE=1` 时可用）：下一次 / 持续 / 取消 probe 延迟 |
+| `shutdown` | 无 | 优雅关闭接收端进程（响应排空后再退出） |
 
 ## 一键集成测试
 
@@ -143,7 +149,8 @@ npm run test:integration
 3. 租约超时换手：旧持有者停止续租 → 新 worker 接手 → 旧持有者迟到汇报被 `stale-owner` 拒绝；
 4. 版本交错：旧版卡在执行途中，新版由另一进程领取先生效，迟到旧版写入不回退配置；
 5. 写入后失联：worker 写入接收端后硬退出，队列与接收端**分别独立重启**，补查区分“曾经生效 / 写入但未生效 / 从未写入”；
-6. 补查复杂度：构造 20 条已结案历史 + 1 条未结案，断言接收端收到的 probe 条目数恰好等于未结案数。
+6. 补查复杂度：构造 20 条已结案历史 + 1 条未结案，断言接收端收到的 probe 条目数恰好等于未结案数；
+7. 慢响应/重连不串结果：周期补查卡在慢响应时定时触发只跳过不积压，手工补查独立完成并覆盖发起时全部待结案项，查证失败在响应中可辨别且不误结案，超时后的迟到应答被丢弃，连接恢复后各请求收到自己的结果；期间任务领取与续租照常。
 
 只想快速看效果可以跑演示（临时目录、自动清理）：
 
@@ -160,6 +167,15 @@ npm run demo
 
 **并发正确性。** `claim` 与 `report` 都是 `BEGIN IMMEDIATE` 单事务，SQLite 写锁把多进程并发串行化，
 不会出现两个 worker 同时确认同一轮执行。worker 侧带自动退避重连，队列/接收端重启期间不会崩退。
+
+**查证调用链的结果归属。** 周期补查、手工补查、汇报后连带查证共用队列到接收端的一条长连接。
+客户端为每条请求分配单调递增的 `reqId`，服务端原样回填，客户端按 `reqId` 而不是响应到达顺序关联结果，
+因此同一连接上的多个在途请求（如手工补查与卡住的周期轮并行）各取各的响应。请求超时后客户端主动
+销毁当前连接，半卡死连接上的迟到应答随旧连接一起被丢弃（协议层有显式日志），不可能交给后续调用；
+连接关闭会立即拒绝全部在途请求，由退避重连建立新连接。周期补查由在途标记保护：上一轮未结束时
+定时触发直接跳过，既不启动新一轮也不排队；手工补查绕过该护栏独立执行。查证失败（超时/断连/服务端
+错误）与“查证为否定结论”严格区分：失败时不结案任何版本，并在 `reconcile` 响应中以
+`ok=false, failed=true, error=...` 显式返回。
 
 **状态机。**
 
