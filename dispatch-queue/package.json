@@ -14,6 +14,7 @@
     "receiver": "node dist/receiver/receiver-server.js",
     "worker": "node dist/worker/worker.js",
     "test:integration": "node --import tsx test/integration.test.ts",
+    "test:migration": "node --import tsx test/migration.test.ts",
     "demo": "node --import tsx scripts/demo.ts",
     "test": "npm run test:integration"
   },

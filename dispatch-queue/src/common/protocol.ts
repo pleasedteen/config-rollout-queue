@@ -60,6 +60,8 @@ export interface JsonClient {
   request<T = JsonResponse>(req: JsonRequest): Promise<T>;
   close(): void;
   readonly socket: Socket | null;
+  /** 是否已被显式关闭（关闭后不再自动重连）。 */
+  readonly closed: boolean;
 }
 
 /** 单连接 JSON 客户端：调用方需 await 上一个请求后再发下一个，响应按序返回。 */
@@ -103,15 +105,16 @@ export function jsonClient(host: string, port: number): JsonClient {
     if (socket && !socket.destroyed) return ready;
     buffer = '';
     ready = connectOnce().catch(async (err: unknown) => {
-      // 对端尚未就绪时按退避重连，避免 worker 因瞬时 ECONNREFUSED 崩溃。
-      for (let attempt = 1; attempt <= 50; attempt++) {
+      // 单次请求内只做有界快速重试（约 1.5s 内耗尽），避免长时间挂住请求；
+      // 跨请求的长期重连交给 reconnectingClient：失败后下次请求用全新连接再试。
+      for (let attempt = 1; attempt <= 5; attempt++) {
         if (closed) throw err;
-        await sleep(Math.min(1000, 50 * attempt));
+        await sleep(100 * attempt);
         try {
           await connectOnce();
           return;
         } catch (retryErr) {
-          if (attempt === 50) throw retryErr;
+          if (attempt === 5) throw retryErr;
         }
       }
       throw err;
@@ -122,6 +125,9 @@ export function jsonClient(host: string, port: number): JsonClient {
   const client: JsonClient = {
     get socket() {
       return socket;
+    },
+    get closed() {
+      return closed;
     },
     close() {
       closed = true;
@@ -165,10 +171,15 @@ export function reconnectingClient(host: string, port: number): {
 } {
   let current: JsonClient | null = null;
   let closed = false;
+  function fresh(): JsonClient {
+    // 不缓存可能已耗尽重连次数（内部 closed）的客户端：每次按需新建，对端恢复后即可连上。
+    current = jsonClient(host, port);
+    return current;
+  }
   function ensure(): JsonClient {
     if (closed) throw new Error('client-closed');
-    if (!current || current.socket === null || current.socket.destroyed) {
-      current = jsonClient(host, port);
+    if (!current || current.closed || current.socket === null || current.socket.destroyed) {
+      return fresh();
     }
     return current;
   }
@@ -177,10 +188,10 @@ export function reconnectingClient(host: string, port: number): {
       try {
         return await ensure().request(req);
       } catch (err) {
+        // 显式关闭才永久失败；否则丢弃可能已死的连接并重建一次，对端恢复后下个请求即成功。
         if (closed) throw err;
         current?.close();
-        current = jsonClient(host, port);
-        return await current.request(req);
+        return await fresh().request(req);
       }
     },
     close() {
@@ -194,6 +205,39 @@ export function parseAddr(addr: string): { host: string; port: number } {
   const index = addr.lastIndexOf(':');
   if (index < 0) throw new Error(`地址格式应为 host:port，实际为 ${addr}`);
   return { host: addr.slice(0, index), port: Number(addr.slice(index + 1)) };
+}
+
+/**
+ * 在 127.0.0.1 上监听，端口短暂处于 TIME_WAIT/未释放（EADDRINUSE）时退避重试。
+ * 用于“用原库重启”场景：旧进程刚退出、监听句柄尚未完全释放时也能稳定拉起。
+ */
+export function listenWithRetry(
+  server: Server,
+  port: number,
+  onReady: () => void,
+  retries = 20,
+  retryDelayMs = 100,
+): void {
+  let attempt = 0;
+  const tryListen = (): void => {
+    const onError = (err: NodeJS.ErrnoException): void => {
+      server.off('listening', onListening);
+      if (err.code === 'EADDRINUSE' && attempt < retries) {
+        attempt += 1;
+        setTimeout(tryListen, retryDelayMs).unref();
+        return;
+      }
+      server.emit('error', err);
+    };
+    const onListening = (): void => {
+      server.off('error', onError);
+      onReady();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, '127.0.0.1');
+  };
+  tryListen();
 }
 
 export function sleep(ms: number): Promise<void> {

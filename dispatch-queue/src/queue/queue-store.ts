@@ -5,6 +5,19 @@ import type { Database as DB } from 'better-sqlite3';
 /** 发布生命周期状态。 */
 export type ReleaseState = 'pending' | 'dispatched' | 'effective' | 'skipped';
 
+/** 节点迁移状态：preparing（种子投递中）→ cutover（已切换，旧端冻结）→ done（迁移前版本全部结案）。 */
+export type MigrationState = 'preparing' | 'cutover' | 'done';
+
+export interface MigrationRow {
+  migration_id: string;
+  node: string;
+  state: MigrationState;
+  target_addr: string;
+  cutover_version: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface ReleaseRow {
   node: string;
   version: number;
@@ -22,6 +35,8 @@ export interface ClaimResult {
   claimed: boolean;
   release?: ReleaseRow;
   leaseToken?: string;
+  /** 该节点当前应写入的接收端（迁移节点指向新端，其余为默认端）。 */
+  receiverAddr?: string;
 }
 
 export interface ReconcileCounters {
@@ -39,18 +54,21 @@ export interface ReceiverProbe {
   becameEffective: boolean;
 }
 
-interface ReceiverProbeClient {
-  probe(entries: Array<{ node: string; version: number }>): Promise<ReceiverProbe[]>;
-}
+/** 按接收端地址发起查证：迁移节点路由到新端，其余路由到默认端。 */
+export type ProbeFn = (addr: string, entries: Array<{ node: string; version: number }>) => Promise<ReceiverProbe[]>;
 
 /**
  * 队列持久化层。全部状态保存在 SQLite，WAL 模式；
  * 关键操作（claim / report）使用单条 BEGIN IMMEDIATE 事务串行化。
+ *
+ * defaultReceiverAddr 是未迁移节点使用的接收端；迁移中的节点按 node_migrations.target_addr 路由。
  */
 export class QueueStore {
   private readonly db: DB;
+  private readonly defaultReceiverAddr: string;
 
-  constructor(path: string) {
+  constructor(path: string, defaultReceiverAddr = '127.0.0.1:7101') {
+    this.defaultReceiverAddr = defaultReceiverAddr;
     this.db = new Database(path);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
@@ -86,6 +104,141 @@ export class QueueStore {
         .prepare('SELECT * FROM releases WHERE node = ? AND version = ?')
         .get(node, version) as ReleaseRow | undefined) ?? null
     );
+  }
+
+  // ---------------- 节点迁移 ----------------
+
+  /**
+   * 节点当前应写入的接收端。
+   * preparing 阶段旧端尚未冻结，仍路由旧端，保证任意时刻最多一端能让新写入生效；
+   * cutover/done 后路由新端。
+   */
+  targetReceiverFor(node: string): string {
+    const row = this.db
+      .prepare("SELECT target_addr, state FROM node_migrations WHERE node = ?")
+      .get(node) as { target_addr: string; state: MigrationState } | undefined;
+    if (row && row.state !== 'preparing') return row.target_addr;
+    return this.defaultReceiverAddr;
+  }
+
+  getMigration(node: string): MigrationRow | null {
+    return (
+      (this.db.prepare('SELECT * FROM node_migrations WHERE node = ?').get(node) as MigrationRow | undefined) ?? null
+    );
+  }
+
+  listMigrations(includeDone = false): MigrationRow[] {
+    if (includeDone) {
+      return this.db.prepare('SELECT * FROM node_migrations ORDER BY created_at').all() as MigrationRow[];
+    }
+    return this.db
+      .prepare("SELECT * FROM node_migrations WHERE state != 'done' ORDER BY created_at")
+      .all() as MigrationRow[];
+  }
+
+  /**
+   * 开启一次节点迁移（幂等）：
+   * 同一 node+targetAddr 重复调用返回既有记录；目标地址不同则拒绝，避免同一次迁移指向两个接收端。
+   * 迁移期间发布照常入库、其他节点照常派发；preparing 阶段本节点仍路由旧端，
+   * 待种子成功后原子切到 cutover 才改路由新端。
+   */
+  beginMigration(node: string, targetAddr: string): { created: boolean; migration: MigrationRow; reason?: string } {
+    const now = Date.now();
+    const tx = this.db.transaction((): { created: boolean; migration: MigrationRow; reason?: string } => {
+      const existing = this.getMigration(node);
+      if (existing) {
+        if (existing.target_addr !== targetAddr) {
+          return { created: false, migration: existing, reason: 'target-conflict' };
+        }
+        return { created: false, migration: existing };
+      }
+      const migrationId = randomUUID();
+      this.db
+        .prepare(
+          `INSERT INTO node_migrations(migration_id, node, state, target_addr, cutover_version, created_at, updated_at)
+           VALUES (?, ?, 'preparing', ?, NULL, ?, ?)`,
+        )
+        .run(migrationId, node, targetAddr, now, now);
+      return { created: true, migration: this.getMigration(node)! };
+    });
+    return tx.immediate();
+  }
+
+  /**
+   * 记录切换上界（仍是 preparing，claim 路由仍指旧端）：cutover_version = 此刻已发布最大版本。
+   * 这样种子只覆盖“迁移前版本”；在种子成功投递前不让新端承接写入，避免出现两端都不可写的窗口。幂等。
+   */
+  markCutoverBoundary(node: string): MigrationRow | null {
+    const now = Date.now();
+    const tx = this.db.transaction((): MigrationRow | null => {
+      const migration = this.getMigration(node);
+      if (!migration || migration.state !== 'preparing') return migration;
+      if (migration.cutover_version !== null) return migration; // 上界只定一次
+      const maxRow = this.db
+        .prepare('SELECT MAX(version) AS v FROM releases WHERE node = ?')
+        .get(node) as { v: number | null };
+      this.db
+        .prepare(
+          `UPDATE node_migrations SET cutover_version = ?, updated_at = ?
+           WHERE node = ? AND state = 'preparing'`,
+        )
+        .run(maxRow.v, now, node);
+      return this.getMigration(node);
+    });
+    return tx.immediate();
+  }
+
+  /**
+   * 原子切换：preparing → cutover。仅在种子已成功投递后调用；此后 claim 才路由到新端。
+   * 旧端此前已持久化冻结，因此切换瞬间起只有新端能让该节点的新写入生效。幂等。
+   */
+  markCutover(node: string): MigrationRow | null {
+    const now = Date.now();
+    const tx = this.db.transaction((): MigrationRow | null => {
+      const migration = this.getMigration(node);
+      if (!migration || migration.state === 'done') return migration;
+      if (migration.state === 'cutover') return migration;
+      this.db
+        .prepare(
+          `UPDATE node_migrations SET state = 'cutover', updated_at = ?
+           WHERE node = ? AND state = 'preparing'`,
+        )
+        .run(now, node);
+      return this.getMigration(node);
+    });
+    return tx.immediate();
+  }
+
+  /** 迁移前（版本号 ≤ cutover_version）的未结案发布，用于种子查证与完成判定。 */
+  listPreCutoverOpen(node: string): ReleaseRow[] {
+    const migration = this.getMigration(node);
+    if (!migration || migration.cutover_version === null) return [];
+    return this.db
+      .prepare(
+        `SELECT * FROM releases
+         WHERE node = ? AND version <= ? AND state IN ('pending', 'dispatched')
+         ORDER BY version`,
+      )
+      .all(node, migration.cutover_version) as ReleaseRow[];
+  }
+
+  /**
+   * 迁移完成判定：已切换且迁移前版本全部结案 → done。
+   * 迁移期间新发布（version > cutover_version）的在途处理不阻塞迁移收尾。
+   */
+  refreshMigrationDone(node: string): MigrationRow | null {
+    const tx = this.db.transaction((): MigrationRow | null => {
+      const migration = this.getMigration(node);
+      if (!migration || migration.state !== 'cutover') return migration;
+      const open = this.listPreCutoverOpen(node);
+      if (open.length === 0) {
+        this.db
+          .prepare("UPDATE node_migrations SET state = 'done', updated_at = ? WHERE node = ?")
+          .run(Date.now(), node);
+      }
+      return this.getMigration(node);
+    });
+    return tx.immediate();
   }
 
   /**
@@ -132,6 +285,7 @@ export class QueueStore {
         claimed: true,
         leaseToken,
         release: this.getRelease(row.node, row.version)!,
+        receiverAddr: this.targetReceiverFor(row.node),
       } satisfies ClaimResult;
     });
     return tx.immediate();
@@ -161,7 +315,7 @@ export class QueueStore {
     node: string,
     version: number,
     outcome: 'effective' | 'stale' | 'failed',
-    probeOlder?: ReceiverProbeClient,
+    probe?: ProbeFn,
   ): Promise<{ accepted: boolean; reason?: string; state: ReleaseState }> {
     const now = Date.now();
     const tx = this.db.transaction((): {
@@ -213,21 +367,17 @@ export class QueueStore {
     });
 
     const result = tx.immediate();
-    if (result.accepted && outcome === 'effective' && result.olderOpen.length > 0 && probeOlder) {
-      await this.closeOlderAfterProbe(node, result.olderOpen, probeOlder);
+    if (result.accepted && outcome === 'effective' && result.olderOpen.length > 0 && probe) {
+      await this.closeOlderAfterProbe(node, result.olderOpen, probe);
     }
     return { accepted: result.accepted, reason: result.reason, state: result.state };
   }
 
-  /** 向接收端查证老版本后再结案：曾经生效 → effective，其余 → skipped/保留。 */
-  private async closeOlderAfterProbe(
-    node: string,
-    olderOpen: ReleaseRow[],
-    probeClient: ReceiverProbeClient,
-  ): Promise<void> {
+  /** 向该节点当前接收端查证老版本后再结案：曾经生效 → effective，其余 → skipped/保留。 */
+  private async closeOlderAfterProbe(node: string, olderOpen: ReleaseRow[], probe: ProbeFn): Promise<void> {
     let probes: ReceiverProbe[];
     try {
-      probes = await probeClient.probe(olderOpen.map((r) => ({ node, version: r.version })));
+      probes = await probe(this.targetReceiverFor(node), olderOpen.map((r) => ({ node, version: r.version })));
     } catch {
       // 查证不可用时保留未结案状态，周期补查/重启补查会兜底。
       return;
@@ -288,20 +438,40 @@ export class QueueStore {
   }
 
   /**
-   * 重启补查：只针对未结案版本向接收端查证，不触碰已结案历史。
+   * 重启/周期补查：只针对未结案版本向“该节点当前接收端”查证，不触碰已结案历史。
+   * 迁移中的节点查证新端（迁移前版本由新端迁移事实回答），其余查证默认端，按地址分组发送。
    * - 接收端确认该版本曾经生效（becameEffective=true）→ 结案 effective
    * - 接收端有写入但被更高版本覆盖 → skipped（该版本从未成为生效版）
    * - 完全无写入记录：dispatched 且租约已过期 → 回到 pending 等待重新派发；
    *   pending 保持 pending；租约仍有效的 dispatched 跳过（进程可能还活着）。
    */
-  async reconcile(receiver: ReceiverProbeClient): Promise<ReconcileCounters> {
+  async reconcile(probe: ProbeFn): Promise<ReconcileCounters> {
     const counters: ReconcileCounters = { checked: 0, effective: 0, skipped: 0, errors: 0 };
     const now = Date.now();
     const open = this.listOpenReleases(true, now);
     if (open.length === 0) return counters;
 
-    const probes = await receiver.probe(open.map((r) => ({ node: r.node, version: r.version })));
-    const byKey = new Map(probes.map((p) => [`${p.node}#${p.version}`, p]));
+    // 按目标接收端地址分组：单次补查的跨进程条目总数仍等于未结案版本数，与已结案历史无关。
+    const groups = new Map<string, ReleaseRow[]>();
+    for (const row of open) {
+      const addr = this.targetReceiverFor(row.node);
+      const list = groups.get(addr);
+      if (list) list.push(row);
+      else groups.set(addr, [row]);
+    }
+
+    const byKey = new Map<string, ReceiverProbe>();
+    for (const [addr, rows] of groups) {
+      let probes: ReceiverProbe[];
+      try {
+        probes = await probe(addr, rows.map((r) => ({ node: r.node, version: r.version })));
+      } catch {
+        // 该接收端暂不可用：整组保留未结案，下个周期继续兜底，不丢结论。
+        for (const row of rows) counters.errors += 1;
+        continue;
+      }
+      for (const p of probes) byKey.set(`${p.node}#${p.version}`, p);
+    }
 
     const apply = this.db.transaction((rows: ReleaseRow[]) => {
       for (const row of rows) {
@@ -375,4 +545,13 @@ CREATE TABLE IF NOT EXISTS releases (
   PRIMARY KEY (node, version)
 );
 CREATE INDEX IF NOT EXISTS idx_releases_open ON releases(state, node, version);
+CREATE TABLE IF NOT EXISTS node_migrations (
+  migration_id     TEXT PRIMARY KEY,
+  node             TEXT NOT NULL UNIQUE,
+  state            TEXT NOT NULL CHECK (state IN ('preparing','cutover','done')),
+  target_addr      TEXT NOT NULL,
+  cutover_version INTEGER,
+  created_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL
+);
 `;

@@ -13,6 +13,9 @@ export class Harness {
   readonly receiverPort: number;
   private queueConn: JsonClient | null = null;
   private receiverConn: JsonClient | null = null;
+  /** 额外命名接收端（如迁移目标端）：name → 端口。 */
+  private readonly extraReceiverPorts = new Map<string, number>();
+  private readonly extraReceiverConns = new Map<string, JsonClient>();
 
   private constructor(dir: string, queuePort: number, receiverPort: number) {
     this.dir = dir;
@@ -30,16 +33,78 @@ export class Harness {
     return this.portCounter;
   }
 
+  /** 分配并启动一个额外的命名接收端，返回其 host:port。 */
+  async startExtraReceiver(name: string): Promise<string> {
+    const port = this.nextPort();
+    this.extraReceiverPorts.set(name, port);
+    const env: Record<string, string> = {
+      ...process.env,
+      RECEIVER_PORT: String(port),
+      RECEIVER_DB: join(this.dir, `receiver-${name}.db`),
+    };
+    const child = this.spawn(`receiver:${name}`, ['--import', 'tsx', 'src/receiver/receiver-server.ts'], env);
+    await this.waitForReady(child, `receiver:${name}`);
+    return `127.0.0.1:${port}`;
+  }
+
+  /** 在指定端口启动命名接收端（用于“先不可达、后在同地址恢复”的迁移续跑场景）。 */
+  async startExtraReceiverOnPort(name: string, port: number): Promise<string> {
+    this.extraReceiverPorts.set(name, port);
+    const env: Record<string, string> = {
+      ...process.env,
+      RECEIVER_PORT: String(port),
+      RECEIVER_DB: join(this.dir, `receiver-${name}.db`),
+    };
+    const child = this.spawn(`receiver:${name}`, ['--import', 'tsx', 'src/receiver/receiver-server.ts'], env);
+    await this.waitForReady(child, `receiver:${name}`);
+    return `127.0.0.1:${port}`;
+  }
+
+  /** 用同一个数据库路径重启命名接收端（验证迁移状态持久化、重启后续跑）。 */
+  async restartExtraReceiver(name: string): Promise<void> {
+    const port = this.extraReceiverPorts.get(name);
+    if (!port) throw new Error(`未知接收端: ${name}`);
+    // 先关掉测试侧长连接，再显式结束旧进程并等待其真正退出，避免新进程撞上 EADDRINUSE。
+    this.extraReceiverConns.get(name)?.close();
+    this.extraReceiverConns.delete(name);
+    await this.kill(`receiver:${name}`);
+    const env: Record<string, string> = {
+      ...process.env,
+      RECEIVER_PORT: String(port),
+      RECEIVER_DB: join(this.dir, `receiver-${name}.db`),
+    };
+    const child = this.spawn(`receiver:${name}`, ['--import', 'tsx', 'src/receiver/receiver-server.ts'], env);
+    // 服务端 listenWithRetry 会吸收重启瞬间残留的 EADDRINUSE，这里只需等 ready。
+    await this.waitForReady(child, `receiver:${name}`);
+  }
+
+  extraReceiverClient(name: string): JsonClient {
+    const port = this.extraReceiverPorts.get(name);
+    if (!port) throw new Error(`未知接收端: ${name}`);
+    const existing = this.extraReceiverConns.get(name);
+    if (!existing || existing.closed || existing.socket === null || existing.socket.destroyed) {
+      const conn = jsonClient('127.0.0.1', port);
+      this.extraReceiverConns.set(name, conn);
+      return conn;
+    }
+    return existing;
+  }
+
   /** 长连接复用，避免高频轮询时每次新建 TCP 连接泄漏文件描述符。 */
   queueClient(): JsonClient {
-    if (!this.queueConn || this.queueConn.socket === null || this.queueConn.socket.destroyed) {
+    if (!this.queueConn || this.queueConn.closed || this.queueConn.socket === null || this.queueConn.socket.destroyed) {
       this.queueConn = jsonClient('127.0.0.1', this.queuePort);
     }
     return this.queueConn;
   }
 
   receiverClient(): JsonClient {
-    if (!this.receiverConn || this.receiverConn.socket === null || this.receiverConn.socket.destroyed) {
+    if (
+      !this.receiverConn ||
+      this.receiverConn.closed ||
+      this.receiverConn.socket === null ||
+      this.receiverConn.socket.destroyed
+    ) {
       this.receiverConn = jsonClient('127.0.0.1', this.receiverPort);
     }
     return this.receiverConn;
@@ -66,21 +131,47 @@ export class Harness {
     return child;
   }
 
+  /** 用同一数据库重启默认队列/接收端（独立重启验证）。 */
+  async restartServer(name: 'queue' | 'receiver', extraEnv: Record<string, string> = {}): Promise<void> {
+    if (name === 'queue') {
+      this.queueConn?.close();
+      this.queueConn = null;
+    } else {
+      this.receiverConn?.close();
+      this.receiverConn = null;
+    }
+    await this.waitForExit(name, 5000).catch(() => undefined);
+    await this.startServer(name, extraEnv);
+  }
+
   private waitForReady(child: ChildProcess, name: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${name} 启动超时`)), 15000);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error(`${name} 启动超时`));
+      }, 15000);
+      let readyBuffer = '';
       const onData = (chunk: string): void => {
-        if (chunk.includes('"ready":true')) {
+        readyBuffer += chunk;
+        if (!settled && readyBuffer.includes('"ready":true')) {
+          settled = true;
           clearTimeout(timer);
           child.stdout?.off('data', onData);
+          child.off('exit', onExit);
           resolve();
         }
       };
-      child.stdout?.on('data', onData);
-      child.once('exit', (code) => {
+      const onExit = (code: number | null): void => {
+        // 只认自己持有的这个进程对象；同名重启的新进程是另一个对象，不会进到这里。
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         reject(new Error(`${name} 启动期间退出，code=${String(code)}`));
-      });
+      };
+      child.stdout?.on('data', onData);
+      child.once('exit', onExit);
     });
   }
 
@@ -170,6 +261,7 @@ export class Harness {
     }
     this.queueConn?.close();
     this.receiverConn?.close();
+    for (const conn of this.extraReceiverConns.values()) conn.close();
     await rm(this.dir, { recursive: true, force: true });
   }
 }

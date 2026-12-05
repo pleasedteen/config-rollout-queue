@@ -13,10 +13,13 @@ import { jsonClient, parseAddr, sleep, type JsonResponse } from '../common/proto
  *   NODE_FILTER            只领取指定节点（测试夹具）
  *   PRE_WRITE_DELAY_MS     领取后、写入前延迟（测试夹具，模拟旧版卡在执行途中）
  *   CRASH_AFTER_WRITE=1    接收端写入成功后立即硬退出，不向队列汇报（测试夹具）
+ *   PIN_RECEIVER=1         无视 claim 携带的目标接收端，始终写启动时配置的地址
+ *                          （测试夹具，模拟迁移切换后仍连旧端的在途 worker，其写入应被冻结拒绝）
  *   ONESHOT=1              成功处理一条任务后退出（测试夹具）
  */
 const queueAddr = parseAddr(process.env.QUEUE_ADDR ?? '127.0.0.1:7100');
-const receiverAddr = parseAddr(process.env.RECEIVER_ADDR ?? '127.0.0.1:7101');
+const defaultReceiverAddr = process.env.RECEIVER_ADDR ?? '127.0.0.1:7101';
+parseAddr(defaultReceiverAddr);
 const workerId = process.env.WORKER_ID ?? `worker-${process.pid}-${randomUUID().slice(0, 8)}`;
 const pollMs = Number(process.env.POLL_MS ?? 200);
 const leaseMs = Number(process.env.LEASE_MS ?? 10000);
@@ -24,10 +27,22 @@ const nodeFilter = process.env.NODE_FILTER;
 const preWriteDelay = Number(process.env.PRE_WRITE_DELAY_MS ?? 0);
 const crashAfterWrite = process.env.CRASH_AFTER_WRITE === '1';
 const disableHeartbeat = process.env.DISABLE_HEARTBEAT === '1';
+const pinReceiver = process.env.PIN_RECEIVER === '1';
 const oneshot = process.env.ONESHOT === '1';
 
 const queue = jsonClient(queueAddr.host, queueAddr.port);
-const receiver = jsonClient(receiverAddr.host, receiverAddr.port);
+
+/** 接收端连接缓存：claim 会携带该节点当前应写入的接收端地址（迁移节点指向新端）。 */
+const receiverClients = new Map<string, ReturnType<typeof jsonClient>>();
+function receiverClientFor(addr: string): ReturnType<typeof jsonClient> {
+  let client = receiverClients.get(addr);
+  if (!client || client.socket === null || client.socket.destroyed) {
+    const { host, port } = parseAddr(addr);
+    client = jsonClient(host, port);
+    receiverClients.set(addr, client);
+  }
+  return client;
+}
 
 function log(msg: string): void {
   console.log(`[${workerId}] ${msg}`);
@@ -65,7 +80,12 @@ async function loop(): Promise<void> {
     const node = String(claim.node);
     const version = Number(claim.version);
     const leaseToken = String(claim.leaseToken);
-    log(`领取 ${node}@v${version} attempt=${String(claim.attempt)}`);
+    // 队列按节点迁移状态决定目标接收端；PIN_RECEIVER 夹具强制写旧端以验证冻结兜底。
+    const targetAddr = pinReceiver
+      ? defaultReceiverAddr
+      : (String(claim.receiverAddr ?? defaultReceiverAddr));
+    const target = receiverClientFor(targetAddr);
+    log(`领取 ${node}@v${version} attempt=${String(claim.attempt)} receiver=${targetAddr}`);
 
     // 执行期间定期续租；换手后旧持有者的心跳会被队列拒绝。
     // DISABLE_HEARTBEAT=1 模拟进程卡死/停止续租，租约到期后任务可被其他进程接手。
@@ -88,7 +108,7 @@ async function loop(): Promise<void> {
 
     let writeRes: JsonResponse;
     try {
-      writeRes = await receiver.request({
+      writeRes = await target.request({
         op: 'write',
         node,
         version,
@@ -103,6 +123,19 @@ async function loop(): Promise<void> {
       continue;
     }
     if (heartbeat) clearInterval(heartbeat);
+
+    // 迁移切换后旧端已冻结：在途/迟到写入被拒，汇报 failed 让任务回到 pending，
+    // 随后会被重新领取并写入新端（旧端任何写入都不会生效）。
+    if (!writeRes.ok) {
+      if (writeRes.error === 'node-frozen') {
+        log(`旧接收端已冻结（节点已迁出），${node}@v${version} 写入被拒，汇报 failed 改由新端执行`);
+      } else {
+        log(`接收端拒绝写入 ${node}@v${version}: ${String(writeRes.error)}，汇报 failed`);
+      }
+      await safeReport(leaseToken, node, version, 'failed');
+      if (oneshot) return;
+      continue;
+    }
 
     if (crashAfterWrite) {
       log(`夹具：写入 ${node}@v${version} 成功后硬退出（不汇报）`);
@@ -140,15 +173,17 @@ async function safeReport(
 }
 
 log(
-  `启动 queue=${process.env.QUEUE_ADDR ?? '127.0.0.1:7100'} receiver=${process.env.RECEIVER_ADDR ?? '127.0.0.1:7101'}` +
-    `${nodeFilter ? ` node=${nodeFilter}` : ''}${crashAfterWrite ? ' CRASH_AFTER_WRITE' : ''}`,
+  `启动 queue=${process.env.QUEUE_ADDR ?? '127.0.0.1:7100'} receiver=${defaultReceiverAddr}` +
+    `${nodeFilter ? ` node=${nodeFilter}` : ''}${crashAfterWrite ? ' CRASH_AFTER_WRITE' : ''}${
+      pinReceiver ? ' PIN_RECEIVER' : ''
+    }`,
 );
 
 loop()
   .then(() => {
     if (keepAlive) clearInterval(keepAlive);
     queue.close();
-    receiver.close();
+    for (const client of receiverClients.values()) client.close();
     process.exit(0);
   })
   .catch((err: unknown) => {

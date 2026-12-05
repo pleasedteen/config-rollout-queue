@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { ReceiverStore } from './receiver-store.js';
-import { startJsonServer, sendJson, type JsonRequest, type JsonResponse } from '../common/protocol.js';
+import { startJsonServer, sendJson, listenWithRetry, type JsonRequest, type JsonResponse } from '../common/protocol.js';
 
 /**
  * 本地模拟接收端服务：
@@ -22,13 +22,21 @@ let probeBatchMax = 0;
 const server = startJsonServer((req: JsonRequest, socket) => {
   switch (req.op) {
     case 'write': {
-      const result = store.write(
-        String(req.node),
-        Number(req.version),
-        req.config,
-        String(req.workerId ?? 'unknown'),
-      );
-      return { ok: true, ...result } satisfies JsonResponse;
+      try {
+        const result = store.write(
+          String(req.node),
+          Number(req.version),
+          req.config,
+          String(req.workerId ?? 'unknown'),
+        );
+        return { ok: true, ...result } satisfies JsonResponse;
+      } catch (err) {
+        // 节点已迁移冻结：返回稳定错误码，worker 据此汇报 failed 触发重新派发（新端执行）。
+        if (err instanceof Error && err.message.startsWith('node-frozen')) {
+          return { ok: false, error: 'node-frozen' } satisfies JsonResponse;
+        }
+        throw err;
+      }
     }
     case 'probe': {
       const entries = (req.entries as Array<{ node: string; version: number }>) ?? [];
@@ -47,6 +55,23 @@ const server = startJsonServer((req: JsonRequest, socket) => {
       return { ok: true, current: store.getCurrent(String(req.node)) } satisfies JsonResponse;
     case 'history':
       return { ok: true, history: store.history(String(req.node)) } satisfies JsonResponse;
+    case 'migrate-seed': {
+      // 队列在切换前把“生效版本 + 未结案查证事实”种子投递给新接收端，整包幂等可重试。
+      const result = store.applyMigrationSeed({
+        migrationId: String(req.migrationId),
+        node: String(req.node),
+        current: (req.current as { version: number; config: unknown } | null) ?? null,
+        facts: (req.facts as Array<{ node: string; version: number; written: boolean; becameEffective: boolean }>) ?? [],
+      });
+      return { ok: result.accepted, ...result } satisfies JsonResponse;
+    }
+    case 'freeze-node': {
+      // 迁移切换：持久化冻结，旧端在途/迟到写入从此不能生效，重启后冻结仍在。
+      const result = store.freezeNode(String(req.migrationId), String(req.node));
+      return { ok: result.frozen, ...result } satisfies JsonResponse;
+    }
+    case 'migration-info':
+      return { ok: true, info: store.getMigrationInfo(String(req.node)) } satisfies JsonResponse;
     case 'shutdown':
       sendJson(socket, { ok: true, bye: true } satisfies JsonResponse);
       console.log('[receiver] 收到 shutdown，退出');
@@ -57,7 +82,7 @@ const server = startJsonServer((req: JsonRequest, socket) => {
   }
 });
 
-server.listen(port, '127.0.0.1', () => {
+listenWithRetry(server, port, () => {
   console.log(`[receiver] 接收端服务已启动 127.0.0.1:${port} db=${dbPath}`);
   console.log(JSON.stringify({ ready: true, service: 'receiver', port }));
 });
