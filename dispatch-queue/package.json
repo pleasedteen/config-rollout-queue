@@ -13,7 +13,9 @@
     "queue": "node dist/queue/queue-server.js",
     "receiver": "node dist/receiver/receiver-server.js",
     "worker": "node dist/worker/worker.js",
+    "host": "node dist/host/host.js",
     "test:integration": "node --import tsx test/integration.test.ts",
+    "test:host": "node --import tsx test/host.test.ts",
     "demo": "node --import tsx scripts/demo.ts",
     "test": "npm run test:integration"
   },

@@ -162,6 +162,7 @@ export class QueueStore {
     version: number,
     outcome: 'effective' | 'stale' | 'failed',
     probeOlder?: ReceiverProbeClient,
+    isCancelled?: () => boolean,
   ): Promise<{ accepted: boolean; reason?: string; state: ReleaseState }> {
     const now = Date.now();
     const tx = this.db.transaction((): {
@@ -170,6 +171,7 @@ export class QueueStore {
       state: ReleaseState;
       olderOpen: ReleaseRow[];
     } => {
+      if (isCancelled?.()) return { accepted: false, reason: 'stopping', state: 'skipped', olderOpen: [] };
       const row = this.getRelease(node, version);
       if (!row) return { accepted: false, reason: 'not-found', state: 'skipped', olderOpen: [] };
       if (row.state === 'effective' || row.state === 'skipped') {
@@ -214,7 +216,7 @@ export class QueueStore {
 
     const result = tx.immediate();
     if (result.accepted && outcome === 'effective' && result.olderOpen.length > 0 && probeOlder) {
-      await this.closeOlderAfterProbe(node, result.olderOpen, probeOlder);
+      await this.closeOlderAfterProbe(node, result.olderOpen, probeOlder, isCancelled);
     }
     return { accepted: result.accepted, reason: result.reason, state: result.state };
   }
@@ -224,6 +226,7 @@ export class QueueStore {
     node: string,
     olderOpen: ReleaseRow[],
     probeClient: ReceiverProbeClient,
+    isCancelled?: () => boolean,
   ): Promise<void> {
     let probes: ReceiverProbe[];
     try {
@@ -232,8 +235,11 @@ export class QueueStore {
       // 查证不可用时保留未结案状态，周期补查/重启补查会兜底。
       return;
     }
+    // 停止开始后才返回的查证结果不得再触发结案（旧实例的迟到响应）。
+    if (isCancelled?.()) return;
     const byVersion = new Map(probes.map((p) => [p.version, p]));
     const apply = this.db.transaction((rows: ReleaseRow[]) => {
+      if (isCancelled?.()) return;
       for (const row of rows) {
         const probe = byVersion.get(row.version);
         if (!probe) continue;
@@ -293,17 +299,22 @@ export class QueueStore {
    * - 接收端有写入但被更高版本覆盖 → skipped（该版本从未成为生效版）
    * - 完全无写入记录：dispatched 且租约已过期 → 回到 pending 等待重新派发；
    *   pending 保持 pending；租约仍有效的 dispatched 跳过（进程可能还活着）。
+   *
+   * 应用阶段再检查一次是否已被并发/停止打断：拿到的 probe 结果若已过期
+   * （例如旧实例停止后才返回），则放弃写库，避免迟到结果触发结案。
    */
-  async reconcile(receiver: ReceiverProbeClient): Promise<ReconcileCounters> {
+  async reconcile(receiver: ReceiverProbeClient, isCancelled?: () => boolean): Promise<ReconcileCounters> {
     const counters: ReconcileCounters = { checked: 0, effective: 0, skipped: 0, errors: 0 };
     const now = Date.now();
     const open = this.listOpenReleases(true, now);
     if (open.length === 0) return counters;
 
     const probes = await receiver.probe(open.map((r) => ({ node: r.node, version: r.version })));
+    if (isCancelled?.()) return counters;
     const byKey = new Map(probes.map((p) => [`${p.node}#${p.version}`, p]));
 
     const apply = this.db.transaction((rows: ReleaseRow[]) => {
+      if (isCancelled?.()) return;
       for (const row of rows) {
         const probe = byKey.get(`${row.node}#${row.version}`);
         if (!probe) {
@@ -311,6 +322,8 @@ export class QueueStore {
           continue;
         }
         counters.checked += 1;
+        // 已被其他路径结案的版本不再重复处理（避免迟到补查改写终态）。
+        if (row.state === 'effective' || row.state === 'skipped') continue;
         if (probe.becameEffective) {
           this.db
             .prepare(`UPDATE releases SET state='effective', updated_at=? WHERE node=? AND version=?`)
