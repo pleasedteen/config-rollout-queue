@@ -130,15 +130,16 @@ async function main(): Promise<void> {
     const c1 = (await ask(q, { op: 'progress', node: 'build-03', version: 1 })).rows as JsonResponse[];
     console.log(`   build-03 v1 最终状态=${String(c1[0]!.state)}（旧领取者的迟到汇报会被拒绝）`);
 
-    // 4. 版本交错防回退
-    console.log('④ build-04：v1 写入迟到，v2 先生效；接收端保证当前配置不回退');
+    // 4. 版本交错防回退 + 授权闸门
+    console.log('④ build-04：v1 卡途中租约过期，v2 先被领取并生效；旧授权写入被闸门拒绝，重派后的 v1 不回退');
     await ask(q, { op: 'publish', node: 'build-04', version: 1, config: { routes: ['old'] } });
     start('worker-old', ['--import', 'tsx', 'src/worker/worker.ts'], {
       ...workerEnv,
       WORKER_ID: 'worker-old',
       NODE_FILTER: 'build-04',
       DISABLE_HEARTBEAT: '1',
-      PRE_WRITE_DELAY_MS: '3500',
+      PRE_WRITE_DELAY_MS: '1800',
+      ONESHOT: '1',
     });
     await sleep(500);
     await ask(q, { op: 'publish', node: 'build-04', version: 2, config: { routes: ['new'] } });
@@ -148,7 +149,13 @@ async function main(): Promise<void> {
       NODE_FILTER: 'build-04',
       ONESHOT: '1',
     });
-    await sleep(4500);
+    // 常驻 worker 接手被闸门拒绝后重派的 v1：v2 已生效，v1 留痕但不回退配置
+    start('worker-redo', ['--import', 'tsx', 'src/worker/worker.ts'], {
+      ...workerEnv,
+      WORKER_ID: 'worker-redo',
+      NODE_FILTER: 'build-04',
+    });
+    await sleep(5000);
     const current = (await ask(r, { op: 'current', node: 'build-04' })).current as JsonResponse;
     console.log(`   接收端当前生效版本=v${String(current.version)}（迟到 v1 写入留痕但不生效）`);
 

@@ -45,6 +45,23 @@ export class Harness {
     return this.receiverConn;
   }
 
+  /** 服务重启后丢弃可能已失效的共享连接，强制下次重新建连。 */
+  resetConnections(): void {
+    this.queueConn?.close();
+    this.receiverConn?.close();
+    this.queueConn = null;
+    this.receiverConn = null;
+  }
+
+  /** 独立的短连接，调用方可自行 close，不影响测试共享长连接。 */
+  newQueueConnection(): JsonClient {
+    return jsonClient('127.0.0.1', this.queuePort);
+  }
+
+  newReceiverConnection(): JsonClient {
+    return jsonClient('127.0.0.1', this.receiverPort);
+  }
+
   /** 启动队列或接收端服务，等待 stdout 打印 ready 行。 */
   async startServer(
     name: 'queue' | 'receiver',
@@ -164,6 +181,22 @@ export class Harness {
     await this.waitForExit(name, 5000).catch(() => child.kill('SIGKILL'));
   }
 
+  /** 优雅关闭并重启队列/接收端（复用同一 SQLite 文件，模拟真实进程重启）。 */
+  async restartServer(name: 'queue' | 'receiver', extraEnv: Record<string, string> = {}): Promise<ChildProcess> {
+    const conn = name === 'queue' ? this.queueConn : this.receiverConn;
+    conn?.close();
+    if (name === 'queue') this.queueConn = null;
+    else this.receiverConn = null;
+    await this.kill(name);
+    const child = await this.startServer(name, extraEnv);
+    // 另一服务的共享连接可能也已在离线期间失效，统一丢弃让其惰性重连。
+    const other = name === 'queue' ? this.receiverConn : this.queueConn;
+    other?.close();
+    if (name === 'queue') this.receiverConn = null;
+    else this.queueConn = null;
+    return child;
+  }
+
   async cleanup(): Promise<void> {
     for (const name of [...this.procs.keys()]) {
       await this.kill(name).catch(() => undefined);
@@ -203,4 +236,21 @@ export async function waitForState(
     timeoutMs,
   );
   return row!;
+}
+
+/**
+ * 直接向接收端发起一次 write（绕过 worker），用于验证授权闸门：
+ * 可伪造/篡改 leaseToken、writeAttempt、config，断言接收端只接受匹配有效授权的写入。
+ * 使用独立连接，避免关闭测试共享的长连接。
+ */
+export async function directWrite(
+  h: Harness,
+  payload: Record<string, unknown>,
+): Promise<JsonResponse> {
+  const client = jsonClient('127.0.0.1', h.receiverPort);
+  try {
+    return await client.request<JsonResponse>({ op: 'write', ...payload } as never);
+  } finally {
+    client.close();
+  }
 }

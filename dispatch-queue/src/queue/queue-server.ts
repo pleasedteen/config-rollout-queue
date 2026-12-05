@@ -26,9 +26,78 @@ mkdirSync(dirname(dbPath), { recursive: true });
 const store = new QueueStore(dbPath);
 const receiver = reconnectingClient(receiverAddr.host, receiverAddr.port);
 
+/**
+ * 把某轮领取登记为接收端写入授权。接收端短暂离线时按退避重试，
+ * 租约仍有效则持续重试；租约已超时则放弃（该版本会被重新领取并登记新授权）。
+ * 返回 false 表示最终未能登记。
+ */
+async function registerGrant(
+  release: {
+    node: string;
+    version: number;
+    config: string;
+    lease_owner: string | null;
+    lease_token: string | null;
+    lease_expires_at: number | null;
+    lease_issued_at: number | null;
+    write_attempt: number;
+  },
+): Promise<boolean> {
+  if (
+    !release.lease_owner ||
+    !release.lease_token ||
+    release.lease_expires_at === null ||
+    release.lease_issued_at === null
+  ) {
+    return false;
+  }
+  let config: unknown;
+  try {
+    config = JSON.parse(release.config);
+  } catch {
+    config = release.config;
+  }
+  const payload = {
+    op: 'register-grant',
+    node: release.node,
+    version: release.version,
+    workerId: release.lease_owner,
+    leaseToken: release.lease_token,
+    writeAttempt: release.write_attempt,
+    config,
+    issuedAt: release.lease_issued_at,
+    expiresAt: release.lease_expires_at,
+  };
+  for (let attempt = 1; attempt <= 40; attempt++) {
+    try {
+      const res = await receiver.request<JsonResponse>(payload);
+      if (res.ok) return true;
+      throw new Error(res.error ?? 'register-grant-failed');
+    } catch (err) {
+      if (Date.now() >= (release.lease_expires_at ?? 0)) {
+        console.error(
+          `[queue] register-grant ${release.node}@v${release.version} 在租约内始终失败，放弃:`,
+          (err as Error).message,
+        );
+        return false;
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(500, 50 * attempt)));
+    }
+  }
+  return false;
+}
+
 async function runReconcile(trigger: string): Promise<void> {
   const started = Date.now();
   try {
+    // 先把当前仍有效租约的写入授权重新登记一遍：
+    // 接收端短暂离线/重启导致登记缺失时，有效领取仍能写入；这也兜底 claim 时登记失败的场景。
+    const active = store.listActiveLeases(Date.now());
+    let grantsRestored = 0;
+    for (const release of active) {
+      if (await registerGrant(release)) grantsRestored += 1;
+    }
+
     const counters = await store.reconcile({
       async probe(entries): Promise<ReceiverProbe[]> {
         const res = await receiver.request<JsonResponse>({ op: 'probe', entries });
@@ -37,7 +106,8 @@ async function runReconcile(trigger: string): Promise<void> {
       },
     });
     console.log(
-      `[queue] reconcile(${trigger}) open=${counters.checked} effective=${counters.effective} ` +
+      `[queue] reconcile(${trigger}) activeLeases=${active.length} grantsRestored=${grantsRestored} ` +
+        `open=${counters.checked} effective=${counters.effective} ` +
         `skipped=${counters.skipped} errors=${counters.errors} cost=${Date.now() - started}ms`,
     );
   } catch (err) {
@@ -54,14 +124,30 @@ const server = startJsonServer(async (req: JsonRequest, socket) => {
     case 'claim': {
       const result = store.claim(String(req.workerId), leaseMs, req.node === undefined ? undefined : String(req.node));
       if (!result.claimed || !result.release) return { ok: true, claimed: false } satisfies JsonResponse;
+      const release = result.release;
+      // 把生产 claim 的写入权限绑定到本轮领取：接收端只接受持有该授权的写入。
+      const granted = await registerGrant(release);
+      if (!granted) {
+        // 接收端在整个租约窗口内都不可达：仅当调用方仍是当前持有者时释放租约，
+        // 让该版本立即回到可领取状态，由后续领取重试整套授权+写入。
+        store.clearLeaseIfOwner(release.node, release.version, result.leaseToken!);
+        return {
+          ok: false,
+          claimed: true,
+          error: 'grant-unavailable',
+          detail: '写入授权登记失败（接收端不可用），租约已释放请重新领取',
+        } satisfies JsonResponse;
+      }
       return {
         ok: true,
         claimed: true,
-        node: result.release.node,
-        version: result.release.version,
-        config: JSON.parse(result.release.config),
+        node: release.node,
+        version: release.version,
+        config: JSON.parse(release.config),
         leaseToken: result.leaseToken,
-        attempt: result.release.attempt,
+        writeAttempt: release.write_attempt,
+        leaseExpiresAt: release.lease_expires_at,
+        attempt: release.attempt,
       } satisfies JsonResponse;
     }
     case 'heartbeat': {

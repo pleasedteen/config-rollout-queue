@@ -53,7 +53,21 @@ async function loop(): Promise<void> {
       continue;
     }
 
-    if (!claim.ok || !claim.claimed) {
+    if (!claim.ok) {
+      if (claim.claimed === true) {
+        // 队列已完成领取但接收端授权登记失败并释放了租约：稍后重新领取即可。
+        log(`领取后授权登记未完成（${String(claim.error)}），稍后重新领取`);
+        await sleep(pollMs * 2);
+        continue;
+      }
+      if (oneshot) {
+        log('ONESHOT：当前没有可领取任务，退出');
+        return;
+      }
+      await sleep(pollMs);
+      continue;
+    }
+    if (!claim.claimed) {
       if (oneshot) {
         log('ONESHOT：当前没有可领取任务，退出');
         return;
@@ -65,7 +79,8 @@ async function loop(): Promise<void> {
     const node = String(claim.node);
     const version = Number(claim.version);
     const leaseToken = String(claim.leaseToken);
-    log(`领取 ${node}@v${version} attempt=${String(claim.attempt)}`);
+    const writeAttempt = Number(claim.writeAttempt ?? 1);
+    log(`领取 ${node}@v${version} attempt=${String(claim.attempt)} writeAttempt=${writeAttempt}`);
 
     // 执行期间定期续租；换手后旧持有者的心跳会被队列拒绝。
     // DISABLE_HEARTBEAT=1 模拟进程卡死/停止续租，租约到期后任务可被其他进程接手。
@@ -88,13 +103,7 @@ async function loop(): Promise<void> {
 
     let writeRes: JsonResponse;
     try {
-      writeRes = await receiver.request({
-        op: 'write',
-        node,
-        version,
-        config: claim.config,
-        workerId,
-      });
+      writeRes = await writeWithAuth(node, version, claim.config, leaseToken, writeAttempt);
     } catch (err) {
       if (heartbeat) clearInterval(heartbeat);
       log(`接收端写入异常 ${node}@v${version}: ${(err as Error).message}，汇报 failed 等待重试`);
@@ -103,6 +112,17 @@ async function loop(): Promise<void> {
       continue;
     }
     if (heartbeat) clearInterval(heartbeat);
+
+    // 授权闸门拒绝（旧授权过期/换手/配置不符）：本轮不能让配置生效，交回队列重新派发。
+    if (writeRes.ok === false) {
+      log(
+        `写入被接收端授权闸门拒绝 ${node}@v${version}: ${String(writeRes.error)} ` +
+          `(${String(writeRes.detail ?? '')})，汇报 failed 等待重新派发`,
+      );
+      await safeReport(leaseToken, node, version, 'failed');
+      if (oneshot) return;
+      continue;
+    }
 
     if (crashAfterWrite) {
       log(`夹具：写入 ${node}@v${version} 成功后硬退出（不汇报）`);
@@ -122,6 +142,38 @@ async function loop(): Promise<void> {
 
     if (oneshot) return;
   }
+}
+
+/**
+ * 携带本轮领取授权（leaseToken + writeAttempt）写入接收端。
+ * 接收端短暂离线（连接失败）时在租约窗口内退避重试；
+ * 授权被明确拒绝（ok=false，如 stale-grant/config-mismatch）不重试，直接交回调用方处理。
+ */
+async function writeWithAuth(
+  node: string,
+  version: number,
+  config: unknown,
+  leaseToken: string,
+  writeAttempt: number,
+): Promise<JsonResponse> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= 30; attempt++) {
+    try {
+      return await receiver.request({
+        op: 'write',
+        node,
+        version,
+        config,
+        workerId,
+        leaseToken,
+        writeAttempt,
+      });
+    } catch (err) {
+      lastErr = err;
+      await sleep(Math.min(500, 50 * attempt));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('write-with-auth 重试耗尽');
 }
 
 async function safeReport(

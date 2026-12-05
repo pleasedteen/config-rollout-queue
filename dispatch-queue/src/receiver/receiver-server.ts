@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { ReceiverStore } from './receiver-store.js';
+import { ReceiverStore, WriteRejectedError } from './receiver-store.js';
 import { startJsonServer, sendJson, type JsonRequest, type JsonResponse } from '../common/protocol.js';
 
 /**
@@ -21,14 +21,38 @@ let probeBatchMax = 0;
 
 const server = startJsonServer((req: JsonRequest, socket) => {
   switch (req.op) {
+    case 'register-grant': {
+      // 队列在每轮 claim 成功后登记写入授权；接收端只信任来自队列通道的登记。
+      store.registerGrant({
+        node: String(req.node),
+        version: Number(req.version),
+        workerId: String(req.workerId),
+        leaseToken: String(req.leaseToken),
+        writeAttempt: Number(req.writeAttempt),
+        config: req.config,
+        issuedAt: Number(req.issuedAt),
+        expiresAt: Number(req.expiresAt),
+      });
+      return { ok: true, registered: true } satisfies JsonResponse;
+    }
     case 'write': {
-      const result = store.write(
-        String(req.node),
-        Number(req.version),
-        req.config,
-        String(req.workerId ?? 'unknown'),
-      );
-      return { ok: true, ...result } satisfies JsonResponse;
+      try {
+        const result = store.write(
+          String(req.node),
+          Number(req.version),
+          req.config,
+          String(req.workerId ?? 'unknown'),
+          req.leaseToken === undefined ? undefined : String(req.leaseToken),
+          req.writeAttempt === undefined ? undefined : Number(req.writeAttempt),
+        );
+        return { ok: true, ...result } satisfies JsonResponse;
+      } catch (err) {
+        if (err instanceof WriteRejectedError) {
+          // 授权闸门拒绝：返回明确错误码，接收端已在 write_rejections 留痕。
+          return { ok: false, error: err.code, detail: err.message } satisfies JsonResponse;
+        }
+        throw err;
+      }
     }
     case 'probe': {
       const entries = (req.entries as Array<{ node: string; version: number }>) ?? [];
@@ -47,6 +71,13 @@ const server = startJsonServer((req: JsonRequest, socket) => {
       return { ok: true, current: store.getCurrent(String(req.node)) } satisfies JsonResponse;
     case 'history':
       return { ok: true, history: store.history(String(req.node)) } satisfies JsonResponse;
+    case 'grant':
+      return { ok: true, grant: store.getGrant(String(req.node), Number(req.version)) } satisfies JsonResponse;
+    case 'rejections':
+      return {
+        ok: true,
+        rejections: store.listRejections(req.node === undefined ? undefined : String(req.node)),
+      } satisfies JsonResponse;
     case 'shutdown':
       sendJson(socket, { ok: true, bye: true } satisfies JsonResponse);
       console.log('[receiver] 收到 shutdown，退出');

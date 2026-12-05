@@ -11,9 +11,11 @@ export interface ReleaseRow {
   config: string;
   state: ReleaseState;
   attempt: number;
+  write_attempt: number;
   lease_owner: string | null;
   lease_token: string | null;
   lease_expires_at: number | null;
+  lease_issued_at: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -56,6 +58,18 @@ export class QueueStore {
     this.db.pragma('foreign_keys = ON');
     this.db.pragma('busy_timeout = 5000');
     this.db.exec(SCHEMA);
+    this.migrate();
+  }
+
+  /** 旧库平滑升级：为既有 releases 表补齐写入授权相关列。 */
+  private migrate(): void {
+    const cols = new Set((this.db.prepare('PRAGMA table_info(releases)').all() as Array<{ name: string }>).map((c) => c.name));
+    if (!cols.has('write_attempt')) {
+      this.db.exec('ALTER TABLE releases ADD COLUMN write_attempt INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.has('lease_issued_at')) {
+      this.db.exec('ALTER TABLE releases ADD COLUMN lease_issued_at INTEGER');
+    }
   }
 
   close(): void {
@@ -120,13 +134,15 @@ export class QueueStore {
           `UPDATE releases
            SET state = 'dispatched',
                attempt = attempt + 1,
+               write_attempt = write_attempt + 1,
                lease_owner = ?,
                lease_token = ?,
                lease_expires_at = ?,
+               lease_issued_at = ?,
                updated_at = ?
            WHERE node = ? AND version = ?`,
         )
-        .run(workerId, leaseToken, expiresAt, now, row.node, row.version);
+        .run(workerId, leaseToken, expiresAt, now, now, row.node, row.version);
 
       return {
         claimed: true,
@@ -150,10 +166,13 @@ export class QueueStore {
   }
 
   /**
-   * 汇报执行结果。只有当前有效领取者能确认本轮执行；
-   * 换手后旧领取者的汇报会被拒绝（stale-owner）。
-   * 生效汇报会把该节点更老的未结案版本一并结案：先向接收端查证，
-   * 曾经生效的记 effective，否则 skipped；查证不可用则保留，交给周期补查。
+   * 汇报执行结果。
+   * - effective/stale 是终态结论：只有当前有效领取者能确认，换手后的旧持有者收到 stale-owner；
+   * - failed 表示“本轮没写成、请重派”：即便租约已过期/已换手（旧持有者迟到汇报），
+   *   也安全地把版本交回 pending —— 若当前仍由该持有者占用则释放；
+   *   若已换手到新持有者则不影响新租约（按 lease_token 匹配才清空）。
+   * 生效汇报会把该节点“从未领取”的更老 pending 版本一并结案 skipped；
+   * 已领取的老版本先向接收端查证，有写入事实才定终态，否则保留待重派。
    */
   async report(
     workerId: string,
@@ -180,6 +199,41 @@ export class QueueStore {
         row.lease_token === leaseToken &&
         row.lease_expires_at !== null &&
         row.lease_expires_at > now;
+
+      if (outcome === 'failed') {
+        if (ownerValid) {
+          // 当前持有者主动放弃：释放租约回到 pending，等待重新派发。
+          this.db
+            .prepare(
+              `UPDATE releases
+               SET state = 'pending', lease_owner = NULL, lease_token = NULL,
+                   lease_expires_at = NULL, lease_issued_at = NULL, updated_at = ?
+               WHERE node = ? AND version = ?`,
+            )
+            .run(now, node, version);
+          return { accepted: true, state: 'pending', olderOpen: [] };
+        }
+        // 调用方已不是当前持有者。若租约只是过期、尚未换手给别人（token 仍匹配），
+        // 这份“没写成”的汇报仍然有效：交回 pending 立刻可重派，不必干等周期补查。
+        const sameTokenExpired =
+          row.lease_owner === workerId &&
+          row.lease_token === leaseToken &&
+          (row.lease_expires_at === null || row.lease_expires_at <= now);
+        if (sameTokenExpired) {
+          this.db
+            .prepare(
+              `UPDATE releases
+               SET state = 'pending', lease_owner = NULL, lease_token = NULL,
+                   lease_expires_at = NULL, lease_issued_at = NULL, updated_at = ?
+               WHERE node = ? AND version = ? AND lease_token = ?`,
+            )
+            .run(now, node, version, leaseToken);
+          return { accepted: true, state: 'pending', olderOpen: [] };
+        }
+        // 已换手给新的有效持有者：旧持有者的 failed 不能影响新租约。
+        return { accepted: false, reason: 'stale-owner', state: row.state, olderOpen: [] };
+      }
+
       if (!ownerValid) return { accepted: false, reason: 'stale-owner', state: row.state, olderOpen: [] };
 
       if (outcome === 'effective' || outcome === 'stale') {
@@ -200,16 +254,7 @@ export class QueueStore {
         return { accepted: true, state: outcome === 'effective' ? 'effective' : 'skipped', olderOpen };
       }
 
-      // failed：释放租约，回到 pending 等待重试，attempt 保留。
-      this.db
-        .prepare(
-          `UPDATE releases
-           SET state = 'pending', lease_owner = NULL, lease_token = NULL,
-               lease_expires_at = NULL, updated_at = ?
-           WHERE node = ? AND version = ?`,
-        )
-        .run(now, node, version);
-      return { accepted: true, state: 'pending', olderOpen: [] };
+      return { accepted: false, reason: 'invalid-outcome', state: row.state, olderOpen: [] };
     });
 
     const result = tx.immediate();
@@ -219,7 +264,14 @@ export class QueueStore {
     return { accepted: result.accepted, reason: result.reason, state: result.state };
   }
 
-  /** 向接收端查证老版本后再结案：曾经生效 → effective，其余 → skipped/保留。 */
+  /**
+   * 向接收端查证老版本后再结案：
+   * - 从未被领取（attempt=0，仍是初始 pending）的版本：更高版本已生效，
+   *   它永远不会再被领取 → skipped；
+   * - 曾领取（attempt>0）且接收端有写入事实 → effective / skipped；
+   * - 曾领取但查无写入（可能仍在执行或即将重派）→ 保留，交给租约超时重派或周期补查，
+   *   绝不能凭“更高版本已生效”就把在途发布直接结案。
+   */
   private async closeOlderAfterProbe(
     node: string,
     olderOpen: ReleaseRow[],
@@ -236,23 +288,25 @@ export class QueueStore {
     const apply = this.db.transaction((rows: ReleaseRow[]) => {
       for (const row of rows) {
         const probe = byVersion.get(row.version);
-        if (!probe) continue;
-        if (probe.becameEffective) {
-          this.db
-            .prepare(`UPDATE releases SET state='effective', updated_at=? WHERE node=? AND version=?`)
-            .run(Date.now(), node, row.version);
-        } else {
+        if (row.attempt === 0) {
+          // 从未领取：新版已生效，旧发布不再有派发价值。
           this.db
             .prepare(`UPDATE releases SET state='skipped', updated_at=? WHERE node=? AND version=?`)
             .run(Date.now(), node, row.version);
+          continue;
         }
+        // 曾领取：必须有接收端写入事实才能定终态；查无写入则保留待重派/补查。
+        if (!probe || !probe.written) continue;
+        this.db
+          .prepare(`UPDATE releases SET state = ?, updated_at = ? WHERE node = ? AND version = ?`)
+          .run(probe.becameEffective ? 'effective' : 'skipped', Date.now(), node, row.version);
       }
     });
     apply.immediate(olderOpen);
   }
 
   /** 进度查询：按节点+版本，或按节点列出全部。 */
-  progress(node: string, version?: number): { node: string; version: number; state: ReleaseState; everEffective: boolean; superseded: boolean; attempt: number; leaseOwner: string | null }[] {
+  progress(node: string, version?: number): { node: string; version: number; state: ReleaseState; everEffective: boolean; superseded: boolean; attempt: number; writeAttempt: number; leaseOwner: string | null }[] {
     const rows = (
       version === undefined
         ? (this.db
@@ -266,6 +320,7 @@ export class QueueStore {
       everEffective: row.state === 'effective',
       superseded: row.state === 'skipped',
       attempt: row.attempt,
+      writeAttempt: row.write_attempt,
       leaseOwner: row.lease_owner,
     }));
     return rows;
@@ -288,11 +343,13 @@ export class QueueStore {
   }
 
   /**
-   * 重启补查：只针对未结案版本向接收端查证，不触碰已结案历史。
+   * 重启/周期补查：只针对未结案版本向接收端查证，不触碰已结案历史。
    * - 接收端确认该版本曾经生效（becameEffective=true）→ 结案 effective
    * - 接收端有写入但被更高版本覆盖 → skipped（该版本从未成为生效版）
    * - 完全无写入记录：dispatched 且租约已过期 → 回到 pending 等待重新派发；
-   *   pending 保持 pending；租约仍有效的 dispatched 跳过（进程可能还活着）。
+   *   租约仍有效则保持 dispatched（worker 可能仍在执行，不能凭“尚未写入”就结案）；
+   *   pending 保持 pending。
+   * 注意：“查无写入”永远不会产生 skipped —— 没有接收端写入事实就不能给一个发布定终态。
    */
   async reconcile(receiver: ReceiverProbeClient): Promise<ReconcileCounters> {
     const counters: ReconcileCounters = { checked: 0, effective: 0, skipped: 0, errors: 0 };
@@ -315,12 +372,30 @@ export class QueueStore {
           this.db
             .prepare(`UPDATE releases SET state='effective', updated_at=? WHERE node=? AND version=?`)
             .run(Date.now(), row.node, row.version);
-          this.db
+          // 更老版本：从未领取（attempt=0）的直接 skipped（不会再派发）；
+          // 曾领取的版本只在接收端确有写入事实时连带结案，查无写入的在途/重派版本保留。
+          const older = this.db
             .prepare(
-              `UPDATE releases SET state='skipped', updated_at=?
-               WHERE node=? AND version<? AND state IN ('pending','dispatched')`,
+              `SELECT * FROM releases
+               WHERE node = ? AND version < ? AND state IN ('pending','dispatched')`,
             )
-            .run(Date.now(), row.node, row.version);
+            .all(row.node, row.version) as ReleaseRow[];
+          for (const old of older) {
+            if (old.attempt === 0) {
+              this.db
+                .prepare(`UPDATE releases SET state='skipped', updated_at=? WHERE node=? AND version=?`)
+                .run(Date.now(), old.node, old.version);
+              counters.skipped += 1;
+              continue;
+            }
+            const p = byKey.get(`${old.node}#${old.version}`);
+            if (!p || !p.written) continue;
+            this.db
+              .prepare(`UPDATE releases SET state = ?, updated_at = ? WHERE node = ? AND version = ?`)
+              .run(p.becameEffective ? 'effective' : 'skipped', Date.now(), old.node, old.version);
+            if (p.becameEffective) counters.effective += 1;
+            else counters.skipped += 1;
+          }
           counters.effective += 1;
         } else if (probe.written) {
           this.db
@@ -331,15 +406,41 @@ export class QueueStore {
           this.db
             .prepare(
               `UPDATE releases SET state='pending', lease_owner=NULL, lease_token=NULL,
-               lease_expires_at=NULL, updated_at=? WHERE node=? AND version=?`,
+               lease_expires_at=NULL, lease_issued_at=NULL, updated_at=? WHERE node=? AND version=?`,
             )
             .run(Date.now(), row.node, row.version);
         }
-        // 其余情况（无写入且租约仍有效）保持原状
+        // 无写入且租约仍有效：保持 dispatched，等待 worker 完成或租约超时，绝不凭“尚未写入”结案。
       }
     });
     apply.immediate(open);
     return counters;
+  }
+
+  /** 列出仍在租约有效期内的领取（用于向接收端重新登记写入授权，例如接收端离线/重启后）。 */
+  listActiveLeases(now: number): ReleaseRow[] {
+    return this.db
+      .prepare(
+        `SELECT * FROM releases
+         WHERE state = 'dispatched' AND lease_expires_at IS NOT NULL AND lease_expires_at > ?`,
+      )
+      .all(now) as ReleaseRow[];
+  }
+
+  /**
+   * 领取已成功但写入授权登记最终失败时，仅在调用方仍是当前持有者的前提下释放租约，
+   * 让该版本立刻回到可领取状态（避免等整个租约超时）。换手后的旧持有者无法清空新租约。
+   */
+  clearLeaseIfOwner(node: string, version: number, leaseToken: string): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE releases
+         SET state = 'pending', lease_owner = NULL, lease_token = NULL,
+             lease_expires_at = NULL, lease_issued_at = NULL, updated_at = ?
+         WHERE node = ? AND version = ? AND lease_token = ?`,
+      )
+      .run(Date.now(), node, version, leaseToken);
+    return result.changes === 1;
   }
 
   /** 简单统计，测试中用来验证补查工作量不随历史增长。 */
@@ -367,9 +468,11 @@ CREATE TABLE IF NOT EXISTS releases (
   config           TEXT NOT NULL,
   state            TEXT NOT NULL CHECK (state IN ('pending','dispatched','effective','skipped')),
   attempt          INTEGER NOT NULL DEFAULT 0,
+  write_attempt    INTEGER NOT NULL DEFAULT 0,
   lease_owner      TEXT,
   lease_token      TEXT,
   lease_expires_at INTEGER,
+  lease_issued_at  INTEGER,
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
   PRIMARY KEY (node, version)
